@@ -5,11 +5,36 @@ from pathlib import Path
 
 def parse_las_file(filepath):
     """
-    Parsea un archivo LAS de forma optimizada usando regex
+    Parsea un archivo LAS respetando la alineación de columnas
     """
     
     with open(filepath, 'r', encoding='utf-8') as f:
         content = f.read()
+    
+    # Extraer información del pozo (~WELL INFORMATION)
+    well_info = {}
+    well_match = re.search(r'~WELL INFORMATION\s*\n(.*?)\n~', content, re.DOTALL)
+    if well_match:
+        for line in well_match.group(1).split('\n'):
+            if line.startswith('#') or not line.strip():
+                continue
+            # Formato: MNEM    VALUE: DESCRIPTION
+            # El separador es ":" seguido de espacios
+            if ':' in line:
+                # Buscar el patrón ":\s+" (colon + espacios)
+                parts = re.split(r':\s+', line, maxsplit=1)
+                if len(parts) == 2:
+                    left_part = parts[0]
+                    desc = parts[1].strip()
+                    
+                    # Dividir left_part por múltiples espacios para separar MNEM y VALUE
+                    # El MNEM termina, luego hay espacios, luego el VALUE
+                    mnem_value = re.split(r'\s{2,}', left_part, maxsplit=1)
+                    if len(mnem_value) == 2:
+                        mnem = mnem_value[0].strip()
+                        value = mnem_value[1].strip()
+                        if mnem:  # Asegurarse que hay un MNEM válido
+                            well_info[mnem] = {'value': value, 'description': desc}
     
     # Extraer CURVE INFORMATION
     curve_match = re.search(r'~CURVE INFORMATION\s*\n(.*?)\n~OTHER', content, re.DOTALL)
@@ -25,9 +50,12 @@ def parse_las_file(filepath):
         if match:
             field_name = match.group(1).strip()
             field_unit = match.group(2).strip()
-            field_names.append(f"{field_name}.{field_unit}" if field_unit else field_name)
+            col_name = f"{field_name}.{field_unit}" if field_unit else field_name
+            # Excluir TIME.S porque ya será la primera columna
+            if col_name != 'TIME.S':
+                field_names.append(col_name)
     
-    print(f"  Campos encontrados: {len(field_names)}")
+    print("Empezando procesamiento de datos...")
     
     # Extraer ASCII LOG DATA
     ascii_match = re.search(r'~ASCII LOG DATA\s*\n(.*)', content, re.DOTALL)
@@ -41,7 +69,7 @@ def parse_las_file(filepath):
     timestamp_pattern = r'^\s*(\d+\.?\d*)\s*$'
     data_blocks = list(re.finditer(timestamp_pattern, ascii_section, re.MULTILINE))
     
-    print(f"  Timestamps encontrados: {len(data_blocks)}")
+    print(f"  Numero de registros encontrados: {len(data_blocks)}")
     
     data_rows = []
     
@@ -58,18 +86,59 @@ def parse_las_file(filepath):
         # Extraer datos entre timestamps
         data_section = ascii_section[start_pos:end_pos]
         
-        # Obtener todos los números
+        # Procesar línea por línea
+        lines = data_section.split('\n')
         row_data = [timestamp]
-        numbers = re.findall(r'-?\d+\.?\d*', data_section)
         
-        for num_str in numbers:
-            row_data.append(float(num_str))
+        # Estructura del LAS: 6 líneas de datos
+        # Definir campos esperados por línea (basado en análisis del archivo)
+        fields_per_line = [8, 8, 8, 8, 8, 3]  # Total = 43 campos
         
-        # Completar a 44 campos + TIME.S = 45 columnas
-        while len(row_data) - 1 < 44:
-            row_data.append(None)
-        if len(row_data) > 45:
-            row_data = row_data[:45]
+        # Saltar la primera línea (normalmente vacía o con espacios después del timestamp)
+        start_line = 1 if len(lines) > 1 and not lines[0].strip() else 0
+        
+        for line_idx in range(len(fields_per_line)):
+            actual_line_idx = start_line + line_idx
+            
+            if actual_line_idx >= len(lines):
+                # Si no hay más líneas, llenar con NaN
+                for _ in range(fields_per_line[line_idx]):
+                    row_data.append(float('nan'))
+                continue
+            
+            line = lines[actual_line_idx]
+            
+            if not line.strip():
+                # Si la línea está vacía, agregar NaN para todos sus campos
+                for _ in range(fields_per_line[line_idx]):
+                    row_data.append(float('nan'))
+                continue
+            
+            # Dividir por espacios para obtener los valores actuales
+            fields = line.split()
+            
+            # Agregar los valores encontrados
+            for i in range(fields_per_line[line_idx]):
+                if i < len(fields):
+                    try:
+                        row_data.append(float(fields[i]))
+                    except:
+                        row_data.append(float('nan'))
+                else:
+                    # Si faltan campos en esta línea, completar con NaN
+                    row_data.append(float('nan'))
+        
+        # Registrar si faltaron datos
+        data_count = len(row_data) - 1
+        if data_count < 43 and idx < 10:
+            print(f"  Aviso: Timestamp {timestamp} tiene {data_count} valores (esperados 43)")
+        
+        # Completar a 44 elementos (timestamp + 43 datos)
+        while len(row_data) < 44:
+            row_data.append(float('nan'))
+        
+        if len(row_data) > 44:
+            row_data = row_data[:44]
         
         data_rows.append(row_data)
         
@@ -81,18 +150,24 @@ def parse_las_file(filepath):
         print(f"  Error: No se encontraron datos válidos")
         return None
     
-    # Crear DataFrame
+    # Crear DataFrame con datos
     column_names = ['TIME.S'] + field_names
-    if len(column_names) < 45:
-        column_names += [f"EXTRA_{i}" for i in range(45 - len(column_names))]
-    else:
-        column_names = column_names[:45]
+    
+    if len(column_names) != 44:
+        print(f"  ERROR: Se esperaban 44 columnas, se tienen {len(column_names)}")
+        return None
     
     df = pd.DataFrame(data_rows, columns=column_names)
     
-    print(f"  Exito: {len(df)} filas, {len(df.columns)} columnas")
+    # Reemplazar valores NaN con la cadena 'NaN'
+    import numpy as np
+    for col in df.columns:
+        df[col] = df[col].apply(lambda x: 'NaN' if pd.isna(x) else x)
     
-    return df
+    print(f"  Exito: {len(df)} filas, {len(df.columns)} columnas")
+    print("Se esta generando el archivo Excel, esto puede tardar un momento...")
+    
+    return df, well_info
 
 def process_las_files(resource_path):
     """
@@ -113,14 +188,37 @@ def process_las_files(resource_path):
     for las_file in las_files:
         print(f"Procesando: {las_file.name}")
         
-        df = parse_las_file(str(las_file))
+        result = parse_las_file(str(las_file))
         
-        if df is not None:
+        if result is not None:
+            df, well_info = result
             # Crear nombre del archivo Excel
             excel_file = las_file.parent / f"{las_file.stem}.xlsx"
             
-            # Guardar a Excel
-            df.to_excel(excel_file, index=False, sheet_name='Datos')
+            # Eliminar archivo anterior si existe
+            if excel_file.exists():
+                try:
+                    excel_file.unlink()
+                except:
+                    pass
+            
+            # Guardar a Excel con dos hojas
+            with pd.ExcelWriter(excel_file, engine='xlsxwriter') as writer:
+                # Primera hoja: Información del pozo (3 columnas: Campo, Valor, Descripción)
+                # En el orden original del archivo LAS (sin sortear alfabéticamente)
+                well_data = []
+                for mnem in well_info.keys():
+                    well_data.append({
+                        'Campo': mnem,
+                        'Valor': well_info[mnem]['value'],
+                        'Descripción': well_info[mnem]['description']
+                    })
+                well_df = pd.DataFrame(well_data)
+                well_df.to_excel(writer, sheet_name='Información del Pozo', index=False)
+                
+                # Segunda hoja: Datos
+                df.to_excel(writer, sheet_name='Datos', index=False)
+            
             print(f"[OK] Archivo generado: {excel_file.name}")
         else:
             print(f"[ERROR] No se pudo procesar: {las_file.name}")
@@ -128,4 +226,4 @@ def process_las_files(resource_path):
 if __name__ == "__main__":
     resource_path = r"c:\Users\User\Documents\Ttanis\Resources"
     process_las_files(resource_path)
-    print("\n¡Proceso completado!")
+    print("\n¡Procesamiento completado!")
